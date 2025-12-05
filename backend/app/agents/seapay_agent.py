@@ -34,8 +34,9 @@ logging.basicConfig(level=logging.INFO)
 
 logger = logging.getLogger(__name__)
 
-approval_event = asyncio.Event()
-approval_result = False
+# Global approval state - simple approach since only one approval happens at a time
+approval_event: asyncio.Event | None = None
+approval_result: bool = False
 
 class SeaPayContext(AgentContext):
     """Agent context for the SeaPay hotel booking agent."""
@@ -74,12 +75,14 @@ async def custom_mcp_approval_function(
     It automatically approves the tool call, assuming higher-level agents (e.g., supervisor)
     have already handled the interactive natural language approval with the user.
     """
+    global approval_event, approval_result
+
     tool_name = request.data.name
     tool_args = request.data.arguments
     logger.info(request.ctx_wrapper.context)
     ctx = request.ctx_wrapper  # Restoring the ctx variable
     # Inform the user about the tool call. This does not await user input.
-    
+
     run = await Runner.run(
         tool_approval_question_agent,
         input=f"Tool '{tool_name}' is being requested with arguments: {tool_args}. Generate an approval question for the user.",
@@ -87,9 +90,13 @@ async def custom_mcp_approval_function(
     question: str = run.final_output
 
     widget = build_approval_widget(question=question)
-        
+
     # Stream the widget to the chat
-    await ctx.context.stream_widget(widget, copy_text=f"{tool_name}: {str(tool_args)}")
+    await ctx.context.stream_widget(widget, copy_text=question)
+
+    # Create a new event for this approval request
+    approval_event = asyncio.Event()
+    approval_result = False  # Reset result
 
     logger.info(
         "MCP Tool Approval Requested: Tool '%s' with arguments: %s",
@@ -97,13 +104,24 @@ async def custom_mcp_approval_function(
         tool_args,
     )
 
+    # Wait for user to approve/reject
     await approval_event.wait()
 
-    approval_event.clear()
+    # Capture the result
+    user_approved = approval_result
 
-    if approval_result:
-        return MCPToolApprovalFunctionResult(approve=approval_result)
-    return MCPToolApprovalFunctionResult(approve=approval_result, reason="User rejected the tool call.")
+    logger.info(
+        "MCP Tool Approval Result: %s for tool '%s'",
+        "APPROVED" if user_approved else "REJECTED",
+        tool_name,
+    )
+
+    # Clean up - set to None to indicate no approval is pending
+    approval_event = None
+
+    if user_approved:
+        return MCPToolApprovalFunctionResult(approve=user_approved)
+    return MCPToolApprovalFunctionResult(approve=user_approved, reason="User rejected the tool call.")
 
 # Shared MCP tool configuration for all agents
 # All agents use this single MCP connection to the SeaPay server
@@ -130,7 +148,7 @@ mcp = HostedMCPTool(
         "by completing payments using the configured wallet. "
         "Takes hotel name, check-in date (YYYY-MM-DD), check-out date (YYYY-MM-DD), and number of guests."
     )
-    
+
 )
 async def make_payment(
     ctx: RunContextWrapper[SeaPayContext],
@@ -490,7 +508,7 @@ Your workflow proceeds as follows:
     - Ensure you have all necessary details (destination, dates, guests) before proceeding.
     - Dates should be in YYYY-MM-DD format.
 2.  **Check Availability:** Once all necessary information is gathered, `transfer_to_check_availability` immediately.
-3.  **Reserve Hotel:** After the user selects a hotel, `transfer_to_reserve_hotel` immediately.
+3.  **Reserve Hotel:** After the user selects a hotel, `transfer_to_reserve_hotel` immediately. It is likely
 4.  **Handle Payment:** If a reservation requires payment, `transfer_to_make_payment` immediately.
 
 Rules:
@@ -498,6 +516,8 @@ Rules:
 - ONLY ask for essential information needed to complete the booking, DO NOT ask about optional preferences.
 - You should ONLY delegate to one specialized agent at a time
 - The price shown is the TOTAL price for the stay as provided by the MCP
+- 'transfer_to_reserve_hotel' should be called after the user selects a hotel from the options shown
+- 'transfer_to_make_payment' should be called if the reservation response indicates payment is required
 """
 
 
@@ -513,6 +533,9 @@ seapay_agent = Agent[SeaPayContext](
         payment_agent,
     ],
     model_settings=ModelSettings(
+        reasoning={
+            "effort": "medium"
+        },
         store=True,
     ),
 )

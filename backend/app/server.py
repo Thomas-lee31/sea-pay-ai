@@ -13,6 +13,7 @@ from chatkit.agents import stream_agent_response
 from chatkit.server import ChatKitServer
 from chatkit.types import (
     Action,
+    HiddenContextItem,
     ThreadItem,
     ThreadMetadata,
     ThreadStreamEvent,
@@ -22,7 +23,7 @@ from chatkit.types import (
 from pydantic import TypeAdapter
 
 from .agents import seapay_agent as seapay_agent_module
-from .agents.seapay_agent import SeaPayContext, seapay_agent, approval_event
+from .agents.seapay_agent import SeaPayContext, seapay_agent
 from .memory_store import MemoryStore
 from .request_context import RequestContext
 from .thread_item_converter import SeaPayThreadItemConverter
@@ -55,14 +56,27 @@ class SeaPayServer(ChatKitServer[RequestContext]):
             context=context,
         )
         items = list(reversed(items_page.data))
+
+        # Log what items we're loading (including hidden context)
+        item_types = [f"{getattr(item, 'type', 'unknown')}:{getattr(item, 'role', 'N/A')}" for item in items]
+        logger.info("Loading %d thread items for agent: %s", len(items), item_types)
+
         input_items = await self.thread_item_converter.to_agent_input(items)
 
         agent, agent_context = self._select_agent(thread, item, context)
 
         result = Runner.run_streamed(agent, input_items, context=agent_context)
 
+        # Collect all events first so we can analyze the run
+        events_to_yield = []
+
         async for event in stream_agent_response(agent_context, result):
+            events_to_yield.append(event)
             yield event
+
+        # After streaming completes, analyze the run and save hidden context about what happened
+        # This helps the supervisor remember what child agents were called in the next API call
+        await self._save_run_context(thread.id, events_to_yield, context)
 
     async def action(
         self,
@@ -133,27 +147,21 @@ class SeaPayServer(ChatKitServer[RequestContext]):
         
         # Handle approval/rejection actions from the approval widget
         elif action_type == "request.approve":
-            # Add hidden user message to chat history (not shown in UI)
-            approval_message = self._create_user_message(
-                thread.id,
-                "I approve this tool call."
-            )
-            await self.store.add_thread_item(thread.id, approval_message, context)
-
+            logger.info("User APPROVED tool call - setting approval_result to True")
             seapay_agent_module.approval_result = True
-            approval_event.set()
+            if seapay_agent_module.approval_event is not None:
+                seapay_agent_module.approval_event.set()
+            else:
+                logger.warning("Approval event is None - no pending approval request")
             return
 
         elif action_type == "request.reject":
-            # Add hidden user message to chat history (not shown in UI)
-            rejection_message = self._create_user_message(
-                thread.id,
-                "I reject this tool call."
-            )
-            await self.store.add_thread_item(thread.id, rejection_message, context)
-
+            logger.info("User REJECTED tool call - setting approval_result to False")
             seapay_agent_module.approval_result = False
-            approval_event.set()
+            if seapay_agent_module.approval_event is not None:
+                seapay_agent_module.approval_event.set()
+            else:
+                logger.warning("Approval event is None - no pending approval request")
             return
 
     async def to_message_content(self, _input: Any) -> Any:
@@ -161,23 +169,51 @@ class SeaPayServer(ChatKitServer[RequestContext]):
         raise RuntimeError("File attachments are not supported in this demo.")
 
     # -- Helpers ----------------------------------------------------
-    def _create_user_message(
+    async def _save_run_context(
         self,
         thread_id: str,
-        text: str,
-    ) -> ThreadItem:
-        """Create a user message item (for internal history tracking)."""
-        user_item_dict: UserMessageItem = {
-            "type": "user_message",
-            "id": str(uuid.uuid4()),
-            "role": "user",
-            "content": [{"type": "input_text", "text": text}],
-            "thread_id": thread_id,
-            "created_at": datetime.now(timezone.utc),
-            "inference_options": {},
-        }
-        thread_item_adapter = TypeAdapter(ThreadItem)
-        return thread_item_adapter.validate_python(user_item_dict)
+        events: list[ThreadStreamEvent],
+        context: RequestContext,
+    ) -> None:
+        """
+        Analyze the agent run and save hidden context about what happened.
+        This preserves information about which agents were called and what they returned,
+        so the supervisor has context in the next API call.
+        """
+        context_notes = []
+
+        for event in events:
+            if hasattr(event, 'type') and event.type == 'thread.item.added':
+                event_item = event.item
+                if hasattr(event_item, 'role') and event_item.role == 'assistant':
+                    if hasattr(event_item, 'content'):
+                        for content_item in event_item.content:
+                            if hasattr(content_item, 'text'):
+                                text = content_item.text
+
+                                # Detect reserve_agent was called and returned payment required
+                                if 'payment is required' in text.lower() or 'payment should be made' in text.lower():
+                                    context_notes.append("Agent 'Reserve Hotel' was called and returned: Payment required (HTTP 402)")
+
+                                # Detect check_availability_agent was called
+                                elif 'found' in text.lower() and 'hotel' in text.lower() and 'options' in text.lower():
+                                    context_notes.append("Agent 'Check Hotel Availability' was called and returned hotel results")
+
+                                # Detect payment_agent completed successfully
+                                elif 'reservation confirmed' in text.lower() or 'payment was automatically processed' in text.lower():
+                                    context_notes.append("Agent 'Make Payment' was called and payment was successful")
+
+        # Only save hidden context if we detected agent activity
+        if context_notes:
+            hidden_context_text = "\n".join(f"[CONTEXT] {note}" for note in context_notes)
+            hidden_item = HiddenContextItem(
+                id=str(uuid.uuid4()),
+                content=hidden_context_text,
+                thread_id=thread_id,
+                created_at=datetime.now(timezone.utc),
+            )
+            await self.store.add_thread_item(thread_id, hidden_item, context)
+            logger.info("Saved hidden context for thread %s: %s", thread_id, context_notes)
 
     async def _process_user_message(
         self,
